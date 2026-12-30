@@ -3,6 +3,8 @@ mod error;
 mod posts;
 mod sse;
 mod state;
+#[cfg(test)]
+mod test_support;
 
 use axum::{
     extract::DefaultBodyLimit,
@@ -38,6 +40,7 @@ async fn main() -> anyhow::Result<()> {
         snapshot_path: snapshot_file,
         media_dir: media_dir.clone(),
         tx,
+        write_lock: Default::default(),
     });
 
     let cors = tower_http::cors::CorsLayer::new()
