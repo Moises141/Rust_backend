@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
-use tokio::{fs, sync::broadcast};
+use tokio::{fs, sync::broadcast, task::JoinHandle};
 
 // DECISIONS — do not reintroduce without discussion:
 // - Profile fields (name, handle, bio, email, phone) are STATIC: set once
@@ -24,7 +24,7 @@ use tokio::{fs, sync::broadcast};
 //   .unwrap(): a single panicking handler should not permanently kill
 //   every future request on an unattended server.
 // - Uploaded images live under DATA_DIR/media, served at /media/, max 5 MiB,
-//   image extensions only (jpg/png/gif/webp/svg).
+//   image extensions only (jpg/png/gif/webp). No SVG: it can carry scripts.
 
 pub const MAX_INBOUND_LOGS: usize = 200;
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -96,6 +96,8 @@ pub struct AppState {
     /// Directory where uploaded images are stored and served from `/media`.
     pub media_dir: PathBuf,
     pub tx: broadcast::Sender<String>,
+    /// Serializes snapshot writes so they never share the temp file.
+    pub write_lock: tokio::sync::Mutex<()>,
 }
 
 pub type SharedState = Arc<AppState>;
@@ -137,14 +139,96 @@ pub fn prune_state(data: &mut AppStateData) {
     }
 }
 
-/// Clones the current state out from under the lock (call this right
-/// after mutating and pruning, then drop the guard) and offloads the
-/// snapshot write plus the SSE "update" broadcast to a background task —
-/// never blocks the caller on disk I/O.
-pub fn persist_and_broadcast(state: &SharedState, data: AppStateData) {
-    let path = state.snapshot_path.clone();
-    tokio::spawn(async move {
-        save_snapshot(data, path).await;
+/// Call this after mutating and pruning, once the write guard is dropped.
+/// Sends the SSE "update" broadcast and writes the snapshot in a background
+/// task, so the caller never blocks on disk I/O. The state is cloned only
+/// after `write_lock` is held, so a late-running task can't overwrite newer
+/// data with older data.
+pub fn persist_and_broadcast(state: &SharedState) -> JoinHandle<()> {
+    let task_state = Arc::clone(state);
+    let handle = tokio::spawn(async move {
+        let _writing = task_state.write_lock.lock().await;
+        let data = read_state(&task_state).clone();
+        save_snapshot(data, task_state.snapshot_path.clone()).await;
     });
     let _ = state.tx.send("update".to_string());
+    handle
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{post, TestState};
+    use chrono::Duration;
+
+    #[test]
+    fn prune_removes_only_expired_unpinned_unarchived_posts() {
+        let past = Some(Utc::now() - Duration::hours(1));
+        let future = Some(Utc::now() + Duration::hours(1));
+
+        let mut pinned = post("pinned", past);
+        pinned.pinned = true;
+        let mut archived = post("archived", past);
+        archived.archived = true;
+
+        let mut data = AppStateData::default();
+        data.posts = vec![
+            post("expired", past),
+            post("live", future),
+            post("forever", None),
+            pinned,
+            archived,
+        ];
+        prune_state(&mut data);
+
+        let ids: Vec<&str> = data.posts.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["live", "forever", "pinned", "archived"]);
+    }
+
+    #[test]
+    fn prune_keeps_the_newest_inbound_logs() {
+        let mut data = AppStateData::default();
+        data.inbound_logs = (0..MAX_INBOUND_LOGS + 5)
+            .map(|i| InboundLog {
+                timestamp: Utc::now(),
+                raw_command: i.to_string(),
+            })
+            .collect();
+        prune_state(&mut data);
+
+        assert_eq!(data.inbound_logs.len(), MAX_INBOUND_LOGS);
+        assert_eq!(data.inbound_logs[0].raw_command, "5");
+    }
+
+    #[tokio::test]
+    async fn snapshot_round_trips() {
+        let t = TestState::new();
+        let mut data = AppStateData::default();
+        data.posts.push(post("a", None));
+
+        save_snapshot(data, t.snapshot_path.clone()).await;
+        let loaded = load_snapshot(&t.snapshot_path).await.expect("snapshot");
+
+        assert_eq!(loaded.posts.len(), 1);
+        assert_eq!(loaded.posts[0].id, "a");
+        assert!(!t.snapshot_path.with_extension("tmp").exists());
+    }
+
+    #[tokio::test]
+    async fn missing_or_corrupt_snapshot_loads_as_none() {
+        let t = TestState::new();
+        assert!(load_snapshot(&t.snapshot_path).await.is_none());
+
+        std::fs::write(&t.snapshot_path, "{ not json").unwrap();
+        assert!(load_snapshot(&t.snapshot_path).await.is_none());
+    }
+
+    #[test]
+    fn snapshot_without_archived_field_still_loads() {
+        let mut value = serde_json::to_value(post("old", None)).unwrap();
+        value.as_object_mut().unwrap().remove("archived");
+
+        let loaded: Post = serde_json::from_value(value).unwrap();
+        assert!(!loaded.archived);
+    }
 }
