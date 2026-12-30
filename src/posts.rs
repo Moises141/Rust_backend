@@ -44,3 +44,33 @@ pub async fn get_feed(State(state): State<SharedState>) -> Json<Vec<FeedPost>> {
         .collect();
     Json(visible)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::write_state;
+    use crate::test_support::{post, TestState};
+    use chrono::Duration;
+
+    #[tokio::test]
+    async fn feed_hides_expired_and_archived_posts() {
+        let t = TestState::new();
+        let past = Some(Utc::now() - Duration::hours(1));
+
+        let mut pinned = post("pinned", past);
+        pinned.pinned = true;
+        let mut archived = post("archived", None);
+        archived.archived = true;
+        // Archiving wins over pinning.
+        let mut both = post("both", None);
+        both.pinned = true;
+        both.archived = true;
+
+        write_state(&t).posts =
+            vec![post("expired", past), post("live", None), pinned, archived, both];
+
+        let Json(feed) = get_feed(State(t.clone())).await;
+        let ids: Vec<&str> = feed.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["live", "pinned"]);
+    }
+}
