@@ -1,5 +1,4 @@
 mod admin;
-mod auth;
 mod error;
 mod posts;
 mod sse;
@@ -52,15 +51,6 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/feed", get(posts::get_feed))
         .route("/api/feed/stream", get(sse::sse_handler))
         .route("/api/inbound", get(admin::get_inbound))
-        .route("/api/auth/signup", post(auth::signup_handler))
-        .route("/api/auth/login", post(auth::login_handler))
-        .route("/api/auth/logout", post(auth::logout_handler))
-        .route("/api/auth/recover", post(auth::recover_handler))
-        .route("/api/auth/me", get(auth::me_handler))
-        .route("/api/auth/avatar", post(auth::set_avatar_handler))
-        .route("/api/posts/:id/react", post(posts::react_handler))
-        .route("/api/posts/:id/comment", post(posts::comment_handler))
-        .route("/api/posts/:id/comments", get(posts::list_comments_handler))
         .route("/webhook/rcs", post(admin::rcs_webhook))
         .route("/cmd", get(admin::cmd_handler).post(admin::cmd_handler))
         // Admin image upload — higher body limit, API-key protected.
