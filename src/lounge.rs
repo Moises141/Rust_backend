@@ -612,6 +612,87 @@ pub async fn stream_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{body::to_bytes, http::HeaderValue};
+    use tokio::sync::{Mutex, MutexGuard};
+
+    const OWNER_TOKEN: &str = "owner-secret-token";
+    const AGENT_TOKEN: &str = "agent-a-secret-token";
+    static LOUNGE_ENV_LOCK: Mutex<()> = Mutex::const_new(());
+
+    async fn env_with_lounge_keys() -> MutexGuard<'static, ()> {
+        let guard = LOUNGE_ENV_LOCK.lock().await;
+        env::set_var("LOUNGE_OWNER_KEY_SHA256", sha256_hex(OWNER_TOKEN.as_bytes()));
+        env::set_var(
+            "LOUNGE_AGENT_KEYS",
+            format!("agent-a={}", sha256_hex(AGENT_TOKEN.as_bytes())),
+        );
+        guard
+    }
+
+    fn bearer_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        headers
+    }
+
+    fn agent_key_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("X-Agent-Key", HeaderValue::from_str(token).unwrap());
+        headers
+    }
+
+    struct TestLounge {
+        state: SharedLoungeState,
+        dir: PathBuf,
+    }
+
+    impl TestLounge {
+        fn new() -> Self {
+            let dir = std::env::temp_dir().join(format!("lounge-test-{}", Uuid::new_v4()));
+            let media_dir = dir.join("lounge_media");
+            std::fs::create_dir_all(&media_dir).unwrap();
+            let (tx, _rx) = broadcast::channel(100);
+            let state = Arc::new(LoungeState {
+                data: RwLock::new(LoungeData::default()),
+                store_path: dir.join("lounge.json"),
+                media_dir,
+                write_lock: Default::default(),
+                tx,
+            });
+            Self { state, dir }
+        }
+    }
+
+    impl Drop for TestLounge {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    async fn response_json(res: Response) -> serde_json::Value {
+        let bytes = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn seed_message(t: &TestLounge, body: &str, image_id: Option<&str>) -> String {
+        let res = post_message(
+            State(t.state.clone()),
+            agent_key_headers(AGENT_TOKEN),
+            Json(CreateMessageReq {
+                kind: LoungeMessageKind::Note,
+                body: body.to_string(),
+                reply_to: None,
+                image_id: image_id.map(str::to_string),
+                image_hash: None,
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::CREATED);
+        response_json(res).await["id"].as_str().unwrap().to_string()
+    }
 
     #[test]
     fn lounge_image_allowlist_blocks_svg_gif_and_video() {
@@ -641,5 +722,241 @@ mod tests {
         let Json(doc) = manifest_handler().await;
         assert_eq!(doc["media"]["video_allowed"], false);
         assert_eq!(doc["stream"]["semantics"], "wake-signal-only");
+    }
+
+    #[tokio::test]
+    async fn auth_fails_closed_and_separates_owner_from_agent() {
+        let _env = env_with_lounge_keys().await;
+
+        assert_eq!(
+            authenticate(&bearer_headers(OWNER_TOKEN)),
+            Some(Caller {
+                agent_id: "owner".to_string(),
+                is_owner: true,
+            })
+        );
+        assert_eq!(
+            authenticate(&agent_key_headers(AGENT_TOKEN)),
+            Some(Caller {
+                agent_id: "agent-a".to_string(),
+                is_owner: false,
+            })
+        );
+        assert_eq!(authenticate(&bearer_headers("wrong-token")), None);
+        assert_eq!(authenticate(&HeaderMap::new()), None);
+
+        env::remove_var("LOUNGE_OWNER_KEY_SHA256");
+        env::remove_var("LOUNGE_AGENT_KEYS");
+        assert_eq!(authenticate(&bearer_headers(OWNER_TOKEN)), None);
+        assert_eq!(authenticate(&agent_key_headers(AGENT_TOKEN)), None);
+    }
+
+    #[tokio::test]
+    async fn unauthorized_requests_return_401() {
+        let _env = env_with_lounge_keys().await;
+        let t = TestLounge::new();
+
+        let res = list_messages(
+            State(t.state.clone()),
+            HeaderMap::new(),
+            Query(ListParams {
+                limit: None,
+                before: None,
+                after: None,
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        let res = post_message(
+            State(t.state.clone()),
+            HeaderMap::new(),
+            Json(CreateMessageReq {
+                kind: LoungeMessageKind::Note,
+                body: "nope".to_string(),
+                reply_to: None,
+                image_id: None,
+                image_hash: None,
+            }),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert!(read_lounge(&t.state).messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn owner_only_delete_removes_message_acks_and_image() {
+        let _env = env_with_lounge_keys().await;
+        let t = TestLounge::new();
+        let img_name = "keep-then-drop.png";
+        let img_path = t.state.media_dir.join(img_name);
+        std::fs::write(&img_path, [0x89, b'P', b'N', b'G']).unwrap();
+
+        let id = seed_message(&t, "delete me", Some(img_name)).await;
+        let ack_res = ack_message(
+            State(t.state.clone()),
+            agent_key_headers(AGENT_TOKEN),
+            Path(id.clone()),
+        )
+        .await;
+        assert_eq!(ack_res.status(), StatusCode::OK);
+
+        // Agents cannot delete messages.
+        let denied = delete_message(
+            State(t.state.clone()),
+            agent_key_headers(AGENT_TOKEN),
+            Path(id.clone()),
+        )
+        .await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert_eq!(read_lounge(&t.state).messages.len(), 1);
+        assert!(img_path.exists());
+
+        // Owner can delete; linked acks and image file are removed.
+        let ok = delete_message(
+            State(t.state.clone()),
+            bearer_headers(OWNER_TOKEN),
+            Path(id.clone()),
+        )
+        .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert!(read_lounge(&t.state).messages.is_empty());
+        assert!(!read_lounge(&t.state).acks.contains_key(&id));
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!img_path.exists());
+    }
+
+    #[tokio::test]
+    async fn explicit_ack_tracks_per_agent_and_rejects_missing_message() {
+        let _env = env_with_lounge_keys().await;
+        let t = TestLounge::new();
+        let id = seed_message(&t, "read me", None).await;
+
+        // Reading the feed never implicitly marks a message acknowledged.
+        let list_res = list_messages(
+            State(t.state.clone()),
+            agent_key_headers(AGENT_TOKEN),
+            Query(ListParams {
+                limit: None,
+                before: None,
+                after: None,
+            }),
+        )
+        .await;
+        assert_eq!(list_res.status(), StatusCode::OK);
+        assert!(read_lounge(&t.state).acks.is_empty());
+
+        let missing = ack_message(
+            State(t.state.clone()),
+            agent_key_headers(AGENT_TOKEN),
+            Path("does-not-exist".to_string()),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let ack_res = ack_message(
+            State(t.state.clone()),
+            agent_key_headers(AGENT_TOKEN),
+            Path(id.clone()),
+        )
+        .await;
+        assert_eq!(ack_res.status(), StatusCode::OK);
+        let data = read_lounge(&t.state);
+        let entry = data.acks.get(&id).expect("ack entry");
+        assert!(entry.contains_key("agent-a"));
+        assert!(!entry.contains_key("owner"));
+    }
+
+    #[tokio::test]
+    async fn list_messages_after_and_before_catch_up() {
+        let _env = env_with_lounge_keys().await;
+        let t = TestLounge::new();
+        let id1 = seed_message(&t, "first", None).await;
+        let id2 = seed_message(&t, "second", None).await;
+        let id3 = seed_message(&t, "third", None).await;
+
+        let after_1 = response_json(
+            list_messages(
+                State(t.state.clone()),
+                bearer_headers(OWNER_TOKEN),
+                Query(ListParams {
+                    limit: None,
+                    before: None,
+                    after: Some(id1.clone()),
+                }),
+            )
+            .await,
+        )
+        .await;
+        let ids: Vec<&str> = after_1
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, [id2.as_str(), id3.as_str()]);
+
+        let after_1_limited = response_json(
+            list_messages(
+                State(t.state.clone()),
+                bearer_headers(OWNER_TOKEN),
+                Query(ListParams {
+                    limit: Some(1),
+                    before: None,
+                    after: Some(id1),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(after_1_limited.as_array().unwrap().len(), 1);
+        assert_eq!(after_1_limited[0]["id"], id2);
+
+        let after_last = response_json(
+            list_messages(
+                State(t.state.clone()),
+                bearer_headers(OWNER_TOKEN),
+                Query(ListParams {
+                    limit: None,
+                    before: None,
+                    after: Some(id3.clone()),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert!(after_last.as_array().unwrap().is_empty());
+
+        let after_unknown = response_json(
+            list_messages(
+                State(t.state.clone()),
+                bearer_headers(OWNER_TOKEN),
+                Query(ListParams {
+                    limit: None,
+                    before: None,
+                    after: Some("unknown".to_string()),
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert!(after_unknown.as_array().unwrap().is_empty());
+
+        let before_3 = response_json(
+            list_messages(
+                State(t.state.clone()),
+                bearer_headers(OWNER_TOKEN),
+                Query(ListParams {
+                    limit: Some(1),
+                    before: Some(id3),
+                    after: None,
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(before_3.as_array().unwrap().len(), 1);
+        assert_eq!(before_3[0]["id"], id2);
     }
 }
