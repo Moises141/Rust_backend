@@ -1,4 +1,3 @@
-use crate::auth::is_safe_avatar_url;
 use crate::error::err;
 use crate::state::{
     persist_and_broadcast, prune_state, read_state, write_state, InboundLog, Post, SharedState,
@@ -24,13 +23,17 @@ use uuid::Uuid;
 // - /api/inbound requires the same X-API-Key as /cmd and /webhook/rcs —
 //   it's a raw command log, not a public endpoint.
 // - Admin actions (clear/post/pin/unpin/archive/unarchive/attach/avatar/
-//   signup/delcomment/delpost/upload) remain X-API-Key only.
+//   delpost/upload) remain X-API-Key only.
 // - pin / unpin operate by post ID. Bare "pin" (no ID) still pins the
 //   newest post for backward compatibility.
 // - archive keeps the post in the snapshot but hides it from the public
 //   feed. Archived posts are never pruned by expiration.
 // - Media URLs must be http(s), /assets/, or /media/ (uploaded files).
 // - Uploaded files live under DATA_DIR/media and are served at /media/.
+
+pub fn is_safe_avatar_url(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://") || url.starts_with("/assets/")
+}
 
 /// Same rules as avatars, plus the local /media/ path used by uploads.
 pub fn is_safe_media_url(url: &str) -> bool {
@@ -226,8 +229,6 @@ async fn process_command(state: SharedState, raw: &str) {
             match parts[0].to_lowercase().as_str() {
                 "clear" | "reset" => {
                     st.posts.clear();
-                    st.reactions.clear();
-                    st.comments.clear();
                     st.profile.posts_count = 0;
                 }
                 "post" => {
@@ -271,9 +272,6 @@ async fn process_command(state: SharedState, raw: &str) {
                         pinned: tag == "permanent",
                         archived: false,
                         tags: vec![tag.to_string()],
-                        likes: 0,
-                        replies: 0,
-                        reposts: 0,
                         image_url,
                     };
 
@@ -342,25 +340,9 @@ async fn process_command(state: SharedState, raw: &str) {
                         }
                     }
                 }
-                "signup" => {
-                    if let Some(arg) = parts.get(1) {
-                        match arg.to_lowercase().as_str() {
-                            "on" | "enable" | "true" | "1" => st.signup_enabled = true,
-                            "off" | "disable" | "false" | "0" => st.signup_enabled = false,
-                            _ => {}
-                        }
-                    }
-                }
-                "delcomment" | "rmcomment" => {
-                    if let Some(cid) = parts.get(1) {
-                        st.comments.retain(|c| c.id != *cid);
-                    }
-                }
                 "delpost" | "rmpost" => {
                     if let Some(pid) = parts.get(1) {
                         st.posts.retain(|p| p.id != *pid);
-                        st.reactions.retain(|r| r.post_id != *pid);
-                        st.comments.retain(|c| c.post_id != *pid);
                         st.profile.posts_count = st.posts.len() as u64;
                     }
                 }
