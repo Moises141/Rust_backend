@@ -1,7 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::{
-    env,
     path::PathBuf,
     sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
@@ -24,8 +23,6 @@ use tokio::{fs, sync::broadcast};
 // - RwLock accessors below recover from poisoning instead of panicking on
 //   .unwrap(): a single panicking handler should not permanently kill
 //   every future request on an unattended server.
-// - likes/replies/dislikes on feed responses are computed from
-//   reactions/comments at read time so counters cannot drift.
 // - Uploaded images live under DATA_DIR/media, served at /media/, max 5 MiB,
 //   image extensions only (jpg/png/gif/webp/svg).
 
@@ -59,9 +56,6 @@ pub struct Post {
     #[serde(default)]
     pub archived: bool,
     pub tags: Vec<String>,
-    pub likes: u64,
-    pub replies: u64,
-    pub reposts: u64,
     pub image_url: Option<String>,
 }
 
@@ -72,78 +66,14 @@ pub struct InboundLog {
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
-pub struct Account {
-    pub id: String,
-    pub display_name: String,
-    pub password_hash: String,
-    pub recovery_hash: Option<String>,
-    pub created_at: DateTime<Utc>,
-    /// Public avatar for this user. http(s) or /assets/ only — see
-    /// auth::is_safe_avatar_url.
-    #[serde(default)]
-    pub avatar_url: String,
-}
-
-#[derive(Clone, Serialize, Deserialize, Debug)]
-pub struct Session {
-    pub token_hash: String,
-    pub account_id: String,
-    pub expires_at: DateTime<Utc>,
-}
-
-#[derive(Clone, Serialize, Deserialize, Debug, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum ReactionKind {
-    Like,
-    Dislike,
-}
-
-#[derive(Clone, Serialize, Deserialize, Debug)]
-pub struct Reaction {
-    pub account_id: String,
-    pub post_id: String,
-    pub kind: ReactionKind,
-}
-
-#[derive(Clone, Serialize, Deserialize, Debug)]
-pub struct Comment {
-    pub id: String,
-    pub account_id: String,
-    pub display_name: String,
-    #[serde(default)]
-    pub avatar_url: String,
-    pub post_id: String,
-    pub body: String,
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct AppStateData {
     pub profile: Profile,
     pub posts: Vec<Post>,
     pub inbound_logs: Vec<InboundLog>,
-    #[serde(default)]
-    pub accounts: Vec<Account>,
-    #[serde(default)]
-    pub sessions: Vec<Session>,
-    #[serde(default)]
-    pub reactions: Vec<Reaction>,
-    #[serde(default)]
-    pub comments: Vec<Comment>,
-    #[serde(default = "default_signup_enabled")]
-    pub signup_enabled: bool,
-}
-
-fn default_signup_enabled() -> bool {
-    true
 }
 
 impl Default for AppStateData {
     fn default() -> Self {
-        let signup_enabled = env::var("SIGNUP_ENABLED")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(true);
-
         Self {
             profile: Profile {
                 display_name: "Mb_enterprise".into(),
@@ -156,11 +86,6 @@ impl Default for AppStateData {
             },
             posts: vec![],
             inbound_logs: vec![],
-            accounts: vec![],
-            sessions: vec![],
-            reactions: vec![],
-            comments: vec![],
-            signup_enabled,
         }
     }
 }
@@ -197,22 +122,14 @@ pub async fn save_snapshot(data: AppStateData, path: PathBuf) {
     }
 }
 
-/// Removes expired non-pinned, non-archived posts, orphaned
-/// reactions/comments (any pointing at a post that no longer exists),
-/// expired sessions, and caps inbound_logs at MAX_INBOUND_LOGS. Called
-/// after every mutating request so neither memory nor snapshot.json
-/// grows unbounded. Archived posts are intentionally retained.
+/// Removes expired non-pinned, non-archived posts and caps inbound_logs at
+/// MAX_INBOUND_LOGS. Called after every mutating request so neither memory
+/// nor snapshot.json grows unbounded. Archived posts are intentionally retained.
 pub fn prune_state(data: &mut AppStateData) {
     let now = Utc::now();
     data.posts.retain(|p| {
         p.archived || p.pinned || p.expires_at.map_or(true, |exp| exp > now)
     });
-
-    let post_ids: std::collections::HashSet<_> =
-        data.posts.iter().map(|p| p.id.clone()).collect();
-    data.reactions.retain(|r| post_ids.contains(&r.post_id));
-    data.comments.retain(|c| post_ids.contains(&c.post_id));
-    data.sessions.retain(|s| s.expires_at > now);
 
     if data.inbound_logs.len() > MAX_INBOUND_LOGS {
         let drain_to = data.inbound_logs.len() - MAX_INBOUND_LOGS;
