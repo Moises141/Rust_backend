@@ -1,5 +1,6 @@
 mod admin;
 mod error;
+mod lounge;
 mod posts;
 mod sse;
 mod state;
@@ -28,6 +29,19 @@ async fn main() -> anyhow::Result<()> {
     fs::create_dir_all(&data_dir).await?;
     let media_dir = data_dir.join("media");
     fs::create_dir_all(&media_dir).await?;
+    let lounge_media_dir = data_dir.join("lounge_media");
+    fs::create_dir_all(&lounge_media_dir).await?;
+    let lounge_file = data_dir.join("lounge.json");
+    let mut initial_lounge = lounge::load_lounge(&lounge_file).await.unwrap_or_default();
+    let _ = lounge::prune_lounge(&mut initial_lounge);
+    let (lounge_tx, _lounge_rx) = broadcast::channel::<String>(100);
+    let shared_lounge: lounge::SharedLoungeState = Arc::new(lounge::LoungeState {
+        data: RwLock::new(initial_lounge),
+        store_path: lounge_file,
+        media_dir: lounge_media_dir,
+        write_lock: Default::default(),
+        tx: lounge_tx,
+    });
 
     let snapshot_file = data_dir.join("snapshot.json");
 
@@ -64,8 +78,9 @@ async fn main() -> anyhow::Result<()> {
         // Serve uploaded media files.
         .nest_service("/media", ServeDir::new(media_dir))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .layer(cors)
-        .with_state(shared_state);
+        .with_state(shared_state)
+        .merge(lounge::router(shared_lounge))
+        .layer(cors);
 
     let addr: SocketAddr = bind_addr.parse()?;
     tracing::info!("Server executing on {}", addr);
