@@ -1,4 +1,3 @@
-use crate::auth::is_safe_avatar_url;
 use crate::error::err;
 use crate::state::{
     persist_and_broadcast, prune_state, read_state, write_state, InboundLog, Post, SharedState,
@@ -16,6 +15,7 @@ use sha2::{Digest, Sha256};
 use std::env;
 use std::path::Path;
 use subtle::ConstantTimeEq;
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 // DECISIONS — do not reintroduce without discussion:
@@ -24,13 +24,19 @@ use uuid::Uuid;
 // - /api/inbound requires the same X-API-Key as /cmd and /webhook/rcs —
 //   it's a raw command log, not a public endpoint.
 // - Admin actions (clear/post/pin/unpin/archive/unarchive/attach/avatar/
-//   signup/delcomment/delpost/upload) remain X-API-Key only.
+//   delpost/upload) remain X-API-Key only.
 // - pin / unpin operate by post ID. Bare "pin" (no ID) still pins the
 //   newest post for backward compatibility.
+// - unpin gives a pinned post a fresh 2 days (the default for new posts).
+//   Unpinning a post that isn't pinned leaves its expiry alone.
 // - archive keeps the post in the snapshot but hides it from the public
 //   feed. Archived posts are never pruned by expiration.
 // - Media URLs must be http(s), /assets/, or /media/ (uploaded files).
 // - Uploaded files live under DATA_DIR/media and are served at /media/.
+
+pub fn is_safe_avatar_url(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://") || url.starts_with("/assets/")
+}
 
 /// Same rules as avatars, plus the local /media/ path used by uploads.
 pub fn is_safe_media_url(url: &str) -> bool {
@@ -168,11 +174,11 @@ pub async fn upload_handler(
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
-    let allowed = ["jpg", "jpeg", "png", "gif", "webp", "svg"];
+    let allowed = ["jpg", "jpeg", "png", "gif", "webp"];
     if !allowed.contains(&ext.as_str()) {
         return err(
             StatusCode::BAD_REQUEST,
-            "Only jpg/jpeg/png/gif/webp/svg images are accepted",
+            "Only jpg/jpeg/png/gif/webpimages are accepted",
         );
     }
 
@@ -204,16 +210,12 @@ fn is_plausible_image(data: &[u8], ext: &str) -> bool {
         "png" => data.starts_with(&[0x89, b'P', b'N', b'G']),
         "gif" => data.starts_with(b"GIF8"),
         "webp" => data.len() >= 12 && data.starts_with(b"RIFF") && &data[8..12] == b"WEBP",
-        "svg" => {
-            let head = String::from_utf8_lossy(&data[..data.len().min(256)]).to_lowercase();
-            head.contains("<svg")
-        }
         _ => false,
     }
 }
 
-async fn process_command(state: SharedState, raw: &str) {
-    let snapshot_data = {
+async fn process_command(state: SharedState, raw: &str) -> JoinHandle<()> {
+   {
         let mut st = write_state(&state);
 
         st.inbound_logs.push(InboundLog {
@@ -226,8 +228,6 @@ async fn process_command(state: SharedState, raw: &str) {
             match parts[0].to_lowercase().as_str() {
                 "clear" | "reset" => {
                     st.posts.clear();
-                    st.reactions.clear();
-                    st.comments.clear();
                     st.profile.posts_count = 0;
                 }
                 "post" => {
@@ -271,9 +271,6 @@ async fn process_command(state: SharedState, raw: &str) {
                         pinned: tag == "permanent",
                         archived: false,
                         tags: vec![tag.to_string()],
-                        likes: 0,
-                        replies: 0,
-                        reposts: 0,
                         image_url,
                     };
 
@@ -310,10 +307,11 @@ async fn process_command(state: SharedState, raw: &str) {
                 "unpin" => {
                     // unpin <post-id>
                     if let Some(pid) = parts.get(1) {
-                        if let Some(post) = st.posts.iter_mut().find(|p| p.id == *pid) {
+                        if let Some(post) =
+                            st.posts.iter_mut().find(|p| p.id == *pid && p.pinned)
+                        {
                             post.pinned = false;
-                            // leave expires_at alone — if it already expired
-                            // the post will disappear on next prune/feed read
+                            post.expires_at = Some(Utc::now() + Duration::days(2));
                         }
                     }
                 }
@@ -342,25 +340,9 @@ async fn process_command(state: SharedState, raw: &str) {
                         }
                     }
                 }
-                "signup" => {
-                    if let Some(arg) = parts.get(1) {
-                        match arg.to_lowercase().as_str() {
-                            "on" | "enable" | "true" | "1" => st.signup_enabled = true,
-                            "off" | "disable" | "false" | "0" => st.signup_enabled = false,
-                            _ => {}
-                        }
-                    }
-                }
-                "delcomment" | "rmcomment" => {
-                    if let Some(cid) = parts.get(1) {
-                        st.comments.retain(|c| c.id != *cid);
-                    }
-                }
                 "delpost" | "rmpost" => {
                     if let Some(pid) = parts.get(1) {
                         st.posts.retain(|p| p.id != *pid);
-                        st.reactions.retain(|r| r.post_id != *pid);
-                        st.comments.retain(|c| c.post_id != *pid);
                         st.profile.posts_count = st.posts.len() as u64;
                     }
                 }
@@ -369,8 +351,337 @@ async fn process_command(state: SharedState, raw: &str) {
         }
 
         prune_state(&mut st);
-        st.clone()
-    };
+    }
 
-    persist_and_broadcast(&state, snapshot_data);
+    persist_and_broadcast(&state)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::load_snapshot;
+    use crate::test_support::{env_with_key, headers_with_key, post, TestState, TEST_KEY};
+    use axum::{body::Body, extract::FromRequest, http::Request, response::Response};
+
+    /// Runs a command and waits for its snapshot write to finish.
+    async fn run(t: &TestState, command: &str) {
+        process_command(t.state.clone(), command).await.await.unwrap();
+    }
+
+    // ---- auth ----
+
+    #[tokio::test]
+    async fn auth_accepts_only_the_exact_key() {
+        let _env = env_with_key().await;
+
+        assert!(check_auth(&headers_with_key(TEST_KEY)));
+        assert!(!check_auth(&headers_with_key("wrong")));
+        assert!(!check_auth(&headers_with_key("")));
+        assert!(!check_auth(&HeaderMap::new()));
+    }
+
+    #[tokio::test]
+    async fn auth_fails_closed_without_a_configured_key() {
+        let _env = env_with_key().await;
+
+        env::set_var("RCS_SECRET_KEY", "");
+        assert!(!check_auth(&headers_with_key("")));
+
+        env::remove_var("RCS_SECRET_KEY");
+        assert!(!check_auth(&headers_with_key(TEST_KEY)));
+    }
+
+    #[tokio::test]
+    async fn unauthorized_webhook_changes_nothing() {
+        let _env = env_with_key().await;
+        let t = TestState::new();
+
+        let res = rcs_webhook(State(t.clone()), HeaderMap::new(), "post hi".into())
+            .await
+            .into_response();
+
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert!(read_state(&t).posts.is_empty());
+        assert!(read_state(&t).inbound_logs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn inbound_log_requires_auth() {
+        let _env = env_with_key().await;
+        let t = TestState::new();
+
+        let res = get_inbound(State(t.clone()), HeaderMap::new())
+            .await
+            .into_response();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        let res = get_inbound(State(t.clone()), headers_with_key(TEST_KEY))
+            .await
+            .into_response();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn cmd_accepts_query_or_body_and_rejects_empty() {
+        let _env = env_with_key().await;
+        let t = TestState::new();
+        let call = |c: Option<&str>, body: Option<&str>| {
+            cmd_handler(
+                State(t.clone()),
+                headers_with_key(TEST_KEY),
+                Query(CmdParams { c: c.map(String::from) }),
+                body.map(String::from),
+            )
+        };
+
+        let res = call(Some("post from query"), None).await.into_response();
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = call(None, Some("post from body")).await.into_response();
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = call(None, Some("   ")).await.into_response();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        let bodies: Vec<String> = read_state(&t).posts.iter().map(|p| p.body.clone()).collect();
+        assert_eq!(bodies, ["from body", "from query"]);
+    }
+
+    // ---- commands ----
+
+    #[tokio::test]
+    async fn post_defaults_to_two_days() {
+        let t = TestState::new();
+        run(&t, "post hello world").await;
+
+        let st = read_state(&t);
+        let p = &st.posts[0];
+        assert_eq!(p.body, "hello world");
+        assert_eq!(p.tags, ["2d"]);
+        assert!(!p.pinned);
+        assert_eq!(p.expires_at, Some(p.created_at + Duration::days(2)));
+        assert_eq!(st.profile.posts_count, 1);
+        assert_eq!(st.inbound_logs[0].raw_command, "post hello world");
+    }
+
+    #[tokio::test]
+    async fn post_durations() {
+        let cases = [
+            ("1d", Some(Duration::days(1))),
+            ("2d", Some(Duration::days(2))),
+            ("1w", Some(Duration::weeks(1))),
+            ("permanent", None),
+        ];
+        for (tag, lifetime) in cases {
+            let t = TestState::new();
+            run(&t, &format!("post {tag} hi")).await;
+
+            let st = read_state(&t);
+            let p = &st.posts[0];
+            assert_eq!(p.body, "hi", "{tag}");
+            assert_eq!(p.expires_at, lifetime.map(|d| p.created_at + d), "{tag}");
+            assert_eq!(p.pinned, tag == "permanent", "{tag}");
+        }
+    }
+
+    #[tokio::test]
+    async fn post_takes_an_optional_image_url() {
+        let t = TestState::new();
+        run(&t, "post 1d /media/a.png caption").await;
+
+        let st = read_state(&t);
+        assert_eq!(st.posts[0].image_url.as_deref(), Some("/media/a.png"));
+        assert_eq!(st.posts[0].body, "caption");
+    }
+
+    #[test]
+    fn url_safety_rules() {
+        for ok in ["https://x.test/a.png", "http://x.test/a.png", "/assets/a.png"] {
+            assert!(is_safe_avatar_url(ok), "{ok}");
+            assert!(is_safe_media_url(ok), "{ok}");
+        }
+        assert!(is_safe_media_url("/media/a.png"));
+        assert!(!is_safe_avatar_url("/media/a.png"));
+        for bad in ["javascript:alert(1)", "data:text/html,x", "file:///etc/passwd", ""] {
+            assert!(!is_safe_media_url(bad), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn attach_and_avatar_reject_unsafe_urls() {
+        let t = TestState::new();
+        write_state(&t).posts.push(post("a", None));
+        let original_avatar = read_state(&t).profile.avatar_url.clone();
+
+        run(&t, "attach a javascript:alert(1)").await;
+        run(&t, "avatar javascript:alert(1)").await;
+        assert_eq!(read_state(&t).posts[0].image_url, None);
+        assert_eq!(read_state(&t).profile.avatar_url, original_avatar);
+
+        run(&t, "attach a /media/a.png").await;
+        run(&t, "avatar https://x.test/me.png").await;
+        assert_eq!(read_state(&t).posts[0].image_url.as_deref(), Some("/media/a.png"));
+        assert_eq!(read_state(&t).profile.avatar_url, "https://x.test/me.png");
+    }
+
+    #[tokio::test]
+    async fn pin_and_unpin() {
+        let t = TestState::new();
+        let later = Some(Utc::now() + Duration::days(1));
+        write_state(&t).posts = vec![post("new", later), post("old", later)];
+
+        run(&t, "pin old").await;
+        assert!(read_state(&t).posts[1].pinned);
+        assert_eq!(read_state(&t).posts[1].expires_at, None);
+        assert!(!read_state(&t).posts[0].pinned);
+
+        let before = Utc::now();
+        run(&t, "unpin old").await;
+        let after = Utc::now();
+        assert!(!read_state(&t).posts[1].pinned);
+        let expiry = read_state(&t).posts[1].expires_at.expect("expiry");
+        assert!(expiry >= before + Duration::days(2));
+        assert!(expiry <= after + Duration::days(2));
+
+        // Unpinning a post that isn't pinned must not extend its life.
+        run(&t, "unpin new").await;
+        assert_eq!(read_state(&t).posts[0].expires_at, later);
+
+        // A bare "pin" targets the newest post.
+        run(&t, "pin").await;
+        assert!(read_state(&t).posts[0].pinned);
+    }
+
+    #[tokio::test]
+    async fn archive_unarchive_and_aliases() {
+        let t = TestState::new();
+        write_state(&t).posts.push(post("a", None));
+
+        for (hide, show) in [("archive", "unarchive"), ("hide", "show")] {
+            run(&t, &format!("{hide} a")).await;
+            assert!(read_state(&t).posts[0].archived, "{hide}");
+            run(&t, &format!("{show} a")).await;
+            assert!(!read_state(&t).posts[0].archived, "{show}");
+        }
+    }
+
+    #[tokio::test]
+    async fn delpost_and_clear() {
+        let t = TestState::new();
+        write_state(&t).posts = vec![post("a", None), post("b", None), post("c", None)];
+
+        run(&t, "delpost b").await;
+        assert_eq!(read_state(&t).posts.len(), 2);
+        assert_eq!(read_state(&t).profile.posts_count, 2);
+
+        run(&t, "CLEAR").await;
+        assert!(read_state(&t).posts.is_empty());
+        assert_eq!(read_state(&t).profile.posts_count, 0);
+    }
+
+    #[tokio::test]
+    async fn commands_notify_subscribers() {
+        let t = TestState::new();
+        let mut rx = t.tx.subscribe();
+        run(&t, "post hi").await;
+
+        assert_eq!(rx.recv().await.unwrap(), "update");
+    }
+
+    #[tokio::test]
+    async fn snapshot_writes_wait_their_turn_and_save_the_latest_state() {
+        let t = TestState::new();
+        let earlier_write = t.write_lock.lock().await;
+
+        let write = process_command(t.state.clone(), "post first").await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!t.snapshot_path.exists(), "wrote without the lock");
+
+        // Changes made while the write is queued must still reach disk.
+        write_state(&t).posts.push(post("late", None));
+        drop(earlier_write);
+        write.await.unwrap();
+
+        let saved = load_snapshot(&t.snapshot_path).await.expect("snapshot");
+        assert_eq!(saved.posts.len(), 2);
+    }
+
+    // ---- uploads ----
+
+    const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+    async fn upload(t: &TestState, headers: HeaderMap, filename: &str, data: &[u8]) -> Response {
+        let mut body = format!(
+            "--XBOUND\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n\r\n"
+        )
+        .into_bytes();
+        body.extend_from_slice(data);
+        body.extend_from_slice(b"\r\n--XBOUND--\r\n");
+
+        let request = Request::builder()
+            .header("content-type", "multipart/form-data; boundary=XBOUND")
+            .body(Body::from(body))
+            .unwrap();
+        let multipart = Multipart::from_request(request, &()).await.unwrap();
+
+        upload_handler(State(t.state.clone()), headers, multipart)
+            .await
+            .into_response()
+    }
+
+    fn stored_files(t: &TestState) -> usize {
+        std::fs::read_dir(&t.media_dir).unwrap().count()
+    }
+
+    #[test]
+    fn image_sniffing_matches_extension() {
+        assert!(is_plausible_image(PNG, "png"));
+        assert!(is_plausible_image(&[0xFF, 0xD8, 0xFF, 0xE0], "jpg"));
+        assert!(is_plausible_image(b"GIF89a", "gif"));
+        assert!(is_plausible_image(b"RIFF\0\0\0\0WEBP", "webp"));
+
+        assert!(!is_plausible_image(PNG, "jpg"));
+        assert!(!is_plausible_image(b"RIFF\0\0\0\0WAVE", "webp"));
+        assert!(!is_plausible_image(b"<html>", "png"));
+        assert!(!is_plausible_image(b"GIF", "gif"));
+        assert!(!is_plausible_image(PNG, "exe"));
+        assert!(!is_plausible_image(b"<svg></svg>", "svg"));
+    }
+
+    #[tokio::test]
+    async fn upload_stores_a_valid_image() {
+        let _env = env_with_key().await;
+        let t = TestState::new();
+
+        let res = upload(&t, headers_with_key(TEST_KEY), "../../Photo.PNG", PNG).await;
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let bytes = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let name = json["url"].as_str().unwrap().strip_prefix("/media/").unwrap();
+
+        // The client's filename is discarded; only its extension survives.
+        assert!(name.ends_with(".png"));
+        assert!(!name.contains("Photo") && !name.contains('/'));
+        assert_eq!(std::fs::read(t.media_dir.join(name)).unwrap(), PNG);
+    }
+
+    #[tokio::test]
+    async fn upload_rejections_write_nothing() {
+        let _env = env_with_key().await;
+        let t = TestState::new();
+
+        let res = upload(&t, HeaderMap::new(), "a.png", PNG).await;
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+        let res = upload(&t, headers_with_key(TEST_KEY), "a.exe", PNG).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        let res = upload(&t, headers_with_key(TEST_KEY), "a.png", b"not an image").await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        for name in ["a.svg", "a.SVG"] {
+            let res = upload(&t, headers_with_key(TEST_KEY), name, b"<svg></svg>").await;
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{name}");
+        }
+
+        assert_eq!(stored_files(&t), 0);
+    }
 }

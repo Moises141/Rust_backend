@@ -1,9 +1,11 @@
 mod admin;
-mod auth;
 mod error;
+mod lounge;
 mod posts;
 mod sse;
 mod state;
+#[cfg(test)]
+mod test_support;
 
 use axum::{
     extract::DefaultBodyLimit,
@@ -27,6 +29,19 @@ async fn main() -> anyhow::Result<()> {
     fs::create_dir_all(&data_dir).await?;
     let media_dir = data_dir.join("media");
     fs::create_dir_all(&media_dir).await?;
+    let lounge_media_dir = data_dir.join("lounge_media");
+    fs::create_dir_all(&lounge_media_dir).await?;
+    let lounge_file = data_dir.join("lounge.json");
+    let mut initial_lounge = lounge::load_lounge(&lounge_file).await.unwrap_or_default();
+    let _ = lounge::prune_lounge(&mut initial_lounge);
+    let (lounge_tx, _lounge_rx) = broadcast::channel::<String>(100);
+    let shared_lounge: lounge::SharedLoungeState = Arc::new(lounge::LoungeState {
+        data: RwLock::new(initial_lounge),
+        store_path: lounge_file,
+        media_dir: lounge_media_dir,
+        write_lock: Default::default(),
+        tx: lounge_tx,
+    });
 
     let snapshot_file = data_dir.join("snapshot.json");
 
@@ -39,6 +54,7 @@ async fn main() -> anyhow::Result<()> {
         snapshot_path: snapshot_file,
         media_dir: media_dir.clone(),
         tx,
+        write_lock: Default::default(),
     });
 
     let cors = tower_http::cors::CorsLayer::new()
@@ -52,15 +68,6 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/feed", get(posts::get_feed))
         .route("/api/feed/stream", get(sse::sse_handler))
         .route("/api/inbound", get(admin::get_inbound))
-        .route("/api/auth/signup", post(auth::signup_handler))
-        .route("/api/auth/login", post(auth::login_handler))
-        .route("/api/auth/logout", post(auth::logout_handler))
-        .route("/api/auth/recover", post(auth::recover_handler))
-        .route("/api/auth/me", get(auth::me_handler))
-        .route("/api/auth/avatar", post(auth::set_avatar_handler))
-        .route("/api/posts/:id/react", post(posts::react_handler))
-        .route("/api/posts/:id/comment", post(posts::comment_handler))
-        .route("/api/posts/:id/comments", get(posts::list_comments_handler))
         .route("/webhook/rcs", post(admin::rcs_webhook))
         .route("/cmd", get(admin::cmd_handler).post(admin::cmd_handler))
         // Admin image upload — higher body limit, API-key protected.
@@ -71,8 +78,9 @@ async fn main() -> anyhow::Result<()> {
         // Serve uploaded media files.
         .nest_service("/media", ServeDir::new(media_dir))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .layer(cors)
-        .with_state(shared_state);
+        .with_state(shared_state)
+        .merge(lounge::router(shared_lounge))
+        .layer(cors);
 
     let addr: SocketAddr = bind_addr.parse()?;
     tracing::info!("Server executing on {}", addr);
