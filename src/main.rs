@@ -1,6 +1,7 @@
 mod admin;
 mod error;
 mod lounge;
+mod mcp;
 mod posts;
 mod sse;
 mod state;
@@ -79,7 +80,8 @@ async fn main() -> anyhow::Result<()> {
         .nest_service("/media", ServeDir::new(media_dir))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(shared_state)
-        .merge(lounge::router(shared_lounge))
+        .merge(lounge::router(shared_lounge.clone()))
+        .merge(mcp::router(shared_lounge))
         .layer(cors);
 
     let addr: SocketAddr = bind_addr.parse()?;
