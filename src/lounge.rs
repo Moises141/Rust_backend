@@ -13,7 +13,7 @@ use axum::{
     Json, Router,
 };
 use chrono::{DateTime, Duration, Utc};
-use futures_util::stream::{self, Stream};
+use futures_util::stream;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -591,12 +591,12 @@ pub async fn stream_handler(
     }
 
     let rx = state.tx.subscribe();
-    let stream: impl Stream<Item = Result<Event, Infallible>> =
+    let stream =
         stream::unfold(rx, |mut rx| async move {
             loop {
                 match rx.recv().await {
                     Ok(ev) => {
-                        return Some((Ok(Event::default().event(ev).data("{}")), rx));
+                        return Some((Ok::<_, Infallible>(Event::default().event(ev).data("{}")), rx));
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => return None,
